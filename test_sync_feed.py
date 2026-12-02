@@ -55,6 +55,18 @@ class SavedFeedTests(unittest.TestCase):
         self.assertEqual(sync.fetch_saved_posts(self.session), [])
         self.assertEqual(self.session.get.call_count, 2)
 
+    def test_html_web_feed_falls_back_to_mobile_and_paginates(self):
+        self.session.get.return_value = Response(data=ValueError('HTML'), content_type='text/html')
+        mobile = Mock()
+        mobile.get.side_effect = [
+            Response(data={'items': [{'id': '1'}], 'more_available': True, 'next_max_id': 'next'}),
+            Response(data={'items': [{'id': '2'}], 'more_available': False}),
+        ]
+        self.assertEqual(sync.fetch_saved_posts(self.session, mobile_session=mobile), [{'id': '1'}, {'id': '2'}])
+        self.assertEqual(self.session.get.call_count, 3)
+        self.assertEqual(mobile.get.call_count, 2)
+        self.assertTrue(mobile.get.call_args_list[0].args[0].startswith('https://i.instagram.com/'))
+
     def test_http_failure_does_not_become_successful_empty_sync(self):
         self.session.get.return_value = Response(status=404)
         with self.assertRaisesRegex(RuntimeError, 'HTTP 404'):
