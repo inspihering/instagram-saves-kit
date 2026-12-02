@@ -10,6 +10,7 @@ the mobile/private API, so a web session cookie is sufficient.
 """
 
 import json
+import base64
 import os
 import sys
 import logging
@@ -120,6 +121,30 @@ def make_ig_session(config):
     return session
 
 
+def make_ig_mobile_session(config):
+    """Create a mobile feed session from the same account's existing cookies."""
+    user_id = str(config.get("ig_user_id", ""))
+    session_id = config["ig_session_id"]
+    if not user_id or not session_id:
+        raise ValueError("Instagram user ID and session ID are required for the mobile feed")
+    token_data = json.dumps({"ds_user_id": user_id, "sessionid": session_id}, separators=(",", ":"))
+    token = base64.b64encode(token_data.encode()).decode()
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Instagram 361.0.0.35.82 (iPad13,8; iOS 18_0; en_US; en-US; scale=2.00; 2048x2732; 674117118) AppleWebKit/420+",
+        "x-ig-app-id": "124024574287414",
+        "x-ig-capabilities": "36r/F/8=",
+        "x-ig-connection-type": "WiFi",
+        "x-ig-app-locale": "en-US",
+        "x-ig-device-locale": "en-US",
+        "x-ig-www-claim": "0",
+        "ig-intended-user-id": user_id,
+        "ig-u-ds-user-id": user_id,
+        "authorization": f"Bearer IGT:2:{token}",
+    })
+    return session
+
+
 def test_session(session):
     """Test if the Instagram session is valid."""
     resp = session.get(f"{IG_BASE}/api/v1/accounts/edit/web_form_data/", timeout=IG_TIMEOUT)
@@ -130,14 +155,18 @@ def test_session(session):
     return None
 
 
-def fetch_saved_page(session, params, page):
+class UnexpectedInstagramResponse(RuntimeError):
+    """Instagram sent an unexpected web response instead of a saved feed."""
+
+
+def fetch_saved_page(session, params, page, base_url=IG_BASE):
     """Fetch a feed page without treating an HTML login or error as JSON.
 
     A successful account check does not guarantee the saved feed accepts the
     session. Never log response bodies or query strings: they can contain
     private account data. Only retry transient statuses and malformed bodies.
     """
-    endpoint = f"{IG_BASE}/api/v1/feed/saved/posts/"
+    endpoint = f"{base_url}/api/v1/feed/saved/posts/"
     for attempt in range(1, IG_FEED_ATTEMPTS + 1):
         try:
             resp = session.get(endpoint, params=params, timeout=IG_TIMEOUT)
@@ -191,7 +220,7 @@ def fetch_saved_page(session, params, page):
             else:
                 hints.append("redirected to another URL")
             log.info("Instagram response indicators: %s", ", ".join(hints))
-            raise RuntimeError(
+            raise UnexpectedInstagramResponse(
                 f"Instagram saved feed returned non-JSON content (HTTP 200, {content_type}) "
                 f"after {attempt} attempts. The session may have expired, Instagram may "
                 "require verification, or the endpoint may have changed. Check Instagram "
@@ -205,7 +234,7 @@ def fetch_saved_page(session, params, page):
         return data
 
 
-def fetch_saved_posts(session, known_ids=None, max_pages=200):
+def fetch_saved_posts(session, known_ids=None, max_pages=200, mobile_session=None):
     """Fetch saved posts using Instagram's web REST API.
 
     Instagram returns saves newest-first. When known_ids is given, stop as
@@ -215,13 +244,22 @@ def fetch_saved_posts(session, known_ids=None, max_pages=200):
     all_items = []
     max_id = None
     known_ids = known_ids or set()
+    base_url = IG_BASE
 
     for page in range(max_pages):
         params = {"count": "50"}
         if max_id:
             params["max_id"] = max_id
 
-        data = fetch_saved_page(session, params, page + 1)
+        try:
+            data = fetch_saved_page(session, params, page + 1, base_url)
+        except UnexpectedInstagramResponse:
+            if mobile_session is None or base_url != IG_BASE:
+                raise
+            log.warning("Web saved feed returned a non-JSON page; trying Instagram's mobile feed")
+            session = mobile_session
+            base_url = "https://i.instagram.com"
+            data = fetch_saved_page(session, params, page + 1, base_url)
         items = data.get("items", [])
         all_items.extend(items)
         log.info(f"  Page {page + 1}: {len(items)} items (total: {len(all_items)})")
@@ -456,10 +494,10 @@ def sync():
     full_sync = os.environ.get("FULL_SYNC", "").strip().lower() in ("1", "true", "yes")
     if full_sync:
         log.info("Fetching saved posts (full walk, FULL_SYNC set)...")
-        all_items = fetch_saved_posts(session)
+        all_items = fetch_saved_posts(session, mobile_session=make_ig_mobile_session(config))
     else:
         log.info("Fetching saved posts...")
-        all_items = fetch_saved_posts(session, known_ids=synced_ids)
+        all_items = fetch_saved_posts(session, known_ids=synced_ids, mobile_session=make_ig_mobile_session(config))
     log.info(f"Total saved items: {len(all_items)}")
 
     new_count = 0
@@ -529,7 +567,7 @@ def discover_collections():
     log.info(f"Logged in as @{username}")
     log.info("Scanning the newest saved posts for collection ids...")
 
-    items = fetch_saved_posts(session, max_pages=10)
+    items = fetch_saved_posts(session, max_pages=10, mobile_session=make_ig_mobile_session(config))
     collections = {}
     for item in items:
         media = item.get("media", item)
