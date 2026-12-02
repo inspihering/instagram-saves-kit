@@ -178,6 +178,19 @@ def fetch_saved_page(session, params, page):
                 time.sleep(attempt * 2)
                 continue
             content_type = resp.headers.get("Content-Type", "unknown").split(";", 1)[0]
+            body = resp.text.lower()
+            hints = []
+            if any(marker in body for marker in ("login_required", "log in to instagram", "accounts/login")):
+                hints.append("login markers")
+            if any(marker in body for marker in ("challenge_required", "/challenge/", "/checkpoint/")):
+                hints.append("verification markers")
+            if "<html" in body or "<!doctype html" in body:
+                hints.append("HTML document")
+            if final_path.rstrip("/") == endpoint.lower().rstrip("/"):
+                hints.append("saved-feed URL unchanged")
+            else:
+                hints.append("redirected to another URL")
+            log.info("Instagram response indicators: %s", ", ".join(hints))
             raise RuntimeError(
                 f"Instagram saved feed returned non-JSON content (HTTP 200, {content_type}) "
                 f"after {attempt} attempts. The session may have expired, Instagram may "
