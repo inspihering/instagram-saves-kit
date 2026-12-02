@@ -21,6 +21,7 @@ class Response:
         self.data = data
         self.url = url
         self.headers = {'Content-Type': content_type}
+        self.text = '<html></html>' if 'html' in content_type else ''
     def json(self):
         if isinstance(self.data, Exception):
             raise self.data
