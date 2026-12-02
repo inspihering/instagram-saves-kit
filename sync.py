@@ -30,6 +30,7 @@ LOG_FILE = SCRIPT_DIR / "sync.log"
 IG_BASE = "https://www.instagram.com"
 IG_APP_ID = "936619743392459"
 IG_TIMEOUT = 30  # seconds per HTTP request; a hung request should not stall a scheduled run
+IG_FEED_ATTEMPTS = 3
 
 # Logging
 logging.basicConfig(
@@ -129,6 +130,68 @@ def test_session(session):
     return None
 
 
+def fetch_saved_page(session, params, page):
+    """Fetch a feed page without treating an HTML login or error as JSON.
+
+    A successful account check does not guarantee the saved feed accepts the
+    session. Never log response bodies or query strings: they can contain
+    private account data. Only retry transient statuses and malformed bodies.
+    """
+    endpoint = f"{IG_BASE}/api/v1/feed/saved/posts/"
+    for attempt in range(1, IG_FEED_ATTEMPTS + 1):
+        try:
+            resp = session.get(endpoint, params=params, timeout=IG_TIMEOUT)
+        except requests.RequestException as exc:
+            if attempt == IG_FEED_ATTEMPTS:
+                raise RuntimeError(f"Instagram saved feed request failed on page {page}; check connectivity.") from exc
+            log.warning("Instagram saved feed request failed; retrying (%s/%s)", attempt, IG_FEED_ATTEMPTS)
+            time.sleep(attempt * 2)
+            continue
+
+        # Redirects are followed by requests. A login/challenge landing page
+        # can therefore have status 200 and must be checked before JSON parsing.
+        final_path = resp.url.split("?", 1)[0].lower()
+        if resp.status_code in (401, 403) or any(
+            marker in final_path for marker in ("/accounts/login", "/challenge/", "/checkpoint/")
+        ):
+            raise RuntimeError(
+                "Instagram rejected the saved-feed session or requested verification. "
+                "Sign in to Instagram in your browser, complete any verification, "
+                "and refresh the session cookies in the sync configuration."
+            )
+
+        if resp.status_code == 429 or 500 <= resp.status_code < 600:
+            if attempt < IG_FEED_ATTEMPTS:
+                log.warning("Instagram saved feed returned HTTP %s; retrying (%s/%s)", resp.status_code, attempt, IG_FEED_ATTEMPTS)
+                time.sleep(attempt * 2)
+                continue
+            raise RuntimeError(f"Instagram saved feed returned HTTP {resp.status_code} after {attempt} attempts; try again later.")
+
+        if resp.status_code != 200:
+            raise RuntimeError(f"Instagram saved feed returned HTTP {resp.status_code} on page {page}; the endpoint or session may have changed.")
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            if attempt < IG_FEED_ATTEMPTS:
+                log.warning("Instagram saved feed returned non-JSON content; retrying (%s/%s)", attempt, IG_FEED_ATTEMPTS)
+                time.sleep(attempt * 2)
+                continue
+            content_type = resp.headers.get("Content-Type", "unknown").split(";", 1)[0]
+            raise RuntimeError(
+                f"Instagram saved feed returned non-JSON content (HTTP 200, {content_type}) "
+                f"after {attempt} attempts. The session may have expired, Instagram may "
+                "require verification, or the endpoint may have changed. Check Instagram "
+                "in a browser and refresh the sync's cookies if needed."
+            ) from exc
+
+        if isinstance(data, dict) and (data.get("message") in ("login_required", "challenge_required") or data.get("require_login")):
+            raise RuntimeError("Instagram requires login or verification for the saved feed; refresh the sync's session cookies after signing in.")
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            raise RuntimeError("Instagram saved feed returned an unexpected JSON response; check the session and endpoint.")
+        return data
+
+
 def fetch_saved_posts(session, known_ids=None, max_pages=200):
     """Fetch saved posts using Instagram's web REST API.
 
@@ -145,13 +208,7 @@ def fetch_saved_posts(session, known_ids=None, max_pages=200):
         if max_id:
             params["max_id"] = max_id
 
-        resp = session.get(f"{IG_BASE}/api/v1/feed/saved/posts/", params=params, timeout=IG_TIMEOUT)
-        if resp.status_code != 200:
-            log.error(f"Failed to fetch saved posts (page {page + 1}): HTTP {resp.status_code}")
-            log.error(f"Response: {resp.text[:300]}")
-            break
-
-        data = resp.json()
+        data = fetch_saved_page(session, params, page + 1)
         items = data.get("items", [])
         all_items.extend(items)
         log.info(f"  Page {page + 1}: {len(items)} items (total: {len(all_items)})")
@@ -435,9 +492,10 @@ def sync():
     save_state(state)
 
     log.info("-" * 50)
-    log.info(f"Sync complete: {new_count} new | {skipped} skipped | {len(synced_ids)} total | {errors} errors")
-    log.info(f"Next sync: run this script again or wait for scheduled run")
-
+    log.info(f"Sync results: {new_count} new | {skipped} skipped | {len(synced_ids)} total | {errors} errors")
+    if errors:
+        raise RuntimeError(f"{errors} Notion page(s) failed to sync; run a full sync after resolving the errors to recover missed saves.")
+    log.info("Next sync: run this script again or wait for scheduled run")
     return new_count
 
 
