@@ -146,13 +146,40 @@ def make_ig_mobile_session(config):
 
 
 def test_session(session):
-    """Test if the Instagram session is valid."""
+    """Verify the Instagram web session before any Notion access."""
     resp = session.get(f"{IG_BASE}/api/v1/accounts/edit/web_form_data/", timeout=IG_TIMEOUT)
-    if resp.status_code == 200:
+    # Never log the URL, headers, response body, or exception from the JSON parser.
+    path = resp.url.split("?", 1)[0].lower()
+    if any(marker in path for marker in ("/challenge", "/checkpoint")):
+        raise RuntimeError("Instagram web sign-in check: verification requested.")
+    if resp.status_code == 401 or "/accounts/login" in path:
+        raise RuntimeError("Instagram web sign-in check: login required.")
+    if resp.status_code == 403:
+        raise RuntimeError("Instagram web sign-in check: access refused (HTTP 403).")
+    if resp.status_code == 429:
+        raise RuntimeError("Instagram web sign-in check: rate limited (HTTP 429).")
+    if resp.status_code != 200:
+        raise RuntimeError(f"Instagram web sign-in check: unexpected HTTP {resp.status_code}.")
+
+    try:
         data = resp.json()
-        username = data.get("form_data", {}).get("username", "unknown")
-        return username
-    return None
+    except ValueError:
+        media_type = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        kind = {"text/html": "HTML", "application/json": "invalid JSON"}.get(media_type, "non-JSON content")
+        raise RuntimeError(f"Instagram web sign-in check: unexpected {kind} (HTTP 200).") from None
+
+    if isinstance(data, dict):
+        message = data.get("message")
+        if message in ("challenge_required", "checkpoint_required"):
+            raise RuntimeError("Instagram web sign-in check: verification requested.")
+        if message == "login_required" or data.get("require_login"):
+            raise RuntimeError("Instagram web sign-in check: login required.")
+        form = data.get("form_data")
+        if isinstance(form, dict):
+            username = form.get("username")
+            if isinstance(username, str) and username.strip():
+                return username
+    raise RuntimeError("Instagram web sign-in check: unexpected account response (HTTP 200).")
 
 
 class UnexpectedInstagramResponse(RuntimeError):
